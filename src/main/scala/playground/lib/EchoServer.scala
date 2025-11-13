@@ -1,23 +1,22 @@
 package playground.lib
 
-import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 
 import cats.effect._
-import cats.effect.concurrent._
+import cats.effect.std._
 import cats.syntax.all._
-import fs2.io.tcp.{Socket, SocketGroup}
+import fs2.io.net.{Socket, Network}
 import fs2.{text, Pipe, Stream, Chunk}
 import playground.log.Log
+import com.comcast.ip4s._
 
-class EchoServer[F[_]: Concurrent : ContextShift : Log] private
-                (socketGroup: SocketGroup,
-                 port: Int)
-                (stopFlag: MVar[F, Unit],
+class EchoServer[F[_]: Async : Network : Log] private
+                (port: Int)
+                (stopFlag: Deferred[F, Unit],
                  semaphore: Semaphore[F]) extends Server[F] {
 
   def serve: F[Unit] = {
-    val startListening = socketGroup.server[F](new InetSocketAddress(port))
+    val startListening = Network[F].server(port = Some(Port.fromInt(port).get))
       .evalMap { client =>
         connectionHandler(client, semaphore)
       }
@@ -26,54 +25,52 @@ class EchoServer[F[_]: Concurrent : ContextShift : Log] private
 
     for {
       _ <- Log[F].info(s"Starting the server on port $port")
-      _ <- stopFlag.tryTake
-      listenerFiber <- Concurrent[F].start(startListening)
-      stoppingFiber <- Concurrent[F].start(stopFlag.read *> listenerFiber.cancel)
-      _ <- Sync[F].guarantee(
-        Concurrent[F].race(listenerFiber.join, stoppingFiber.join)
-      )(Log[F].info(s"Shutting down the server"))
+      listenerFiber <- Async[F].start(startListening)
+      stoppingFiber <- Async[F].start(stopFlag.get *> listenerFiber.cancel)
+      _ <- Async[F].guaranteeCase(
+        Async[F].race(listenerFiber.join, stoppingFiber.join)
+      )(_ => Log[F].info(s"Shutting down the server"))
     } yield ()
   }
 
-  def connectionHandler(socket: Resource[F, Socket[F]],
-                        semaphore: Semaphore[F]): F[Fiber[F, Unit]] = {
-    Concurrent[F].start(
+  def connectionHandler(socket: Socket[F],
+                        semaphore: Semaphore[F]): F[Fiber[F, Throwable, Unit]] = {
+    Async[F].start(
       Resource.make(semaphore.tryAcquire) { acquired =>
-        Concurrent[F].whenA(acquired)(semaphore.release)
-      }.product(socket)
-        .use { case (acquired, socket) =>
-          for {
-            _ <- if (acquired) {
-              startSession(socket)
-            } else for {
-              addr <- socket.remoteAddress
-              _ <- Log[F].info(s"Dropping client $addr")
-              message = "Too many connections\n"
-              _ <- socket.write(Chunk.indexedSeq(message.getBytes(StandardCharsets.US_ASCII)))
-            } yield ()
+        Async[F].whenA(acquired)(semaphore.release)
+      }.use { acquired =>
+        for {
+          _ <- if (acquired) {
+            startSession(socket)
+          } else for {
+            addr <- socket.remoteAddress
+            _ <- Log[F].info(s"Dropping client $addr")
+            message = "Too many connections\n"
+            _ <- socket.write(Chunk.array(message.getBytes(StandardCharsets.US_ASCII)))
           } yield ()
-        }
+        } yield ()
+      }
     )
   }
 
   def startSession(socket: Socket[F]): F[Unit] = {
-    val in = socket.reads(8).through(stringReader)
+    val in = socket.reads.through(stringReader)
 
     val out: Pipe[F, String, Unit] =
       _.through(stringWriter)
-        .through(socket.writes())
+        .through(socket.writes)
 
     for {
       addr <- socket.remoteAddress
       _ <- Log[F].info(s"New client $addr")
-      _ <- Sync[F].guarantee(session(in, out)) {
-        Log[F].info(s"Client $addr disconnected")
+      _ <- Async[F].guaranteeCase(session(in, out)) {
+        _ => Log[F].info(s"Client $addr disconnected")
       }
     } yield ()
   }
 
   def session(in: Stream[F, String], out: Pipe[F, String, Unit]): F[Unit] = {
-    val interrupter = Stream.eval(stopFlag.read)
+    val interrupter = Stream.eval(stopFlag.get)
       .map(_ => "Shutting down the server")
 
     val reads = in
@@ -84,7 +81,7 @@ class EchoServer[F[_]: Concurrent : ContextShift : Log] private
       _.flatMap {
         case "" => Stream.emit("Good bye!")
         case "shutdown" =>
-          Stream.eval_(stopFlag.put(()))
+          Stream.exec(stopFlag.complete(()).void)
         case s => Stream.emit(s"Unknown command: $s")
       }
         .mergeHaltBoth(interrupter)
@@ -94,24 +91,21 @@ class EchoServer[F[_]: Concurrent : ContextShift : Log] private
   }
 
   def stringReader: Pipe[F, Byte, String] =
-    _.through(text.utf8Decode)
+    _.through(text.utf8.decode)
       .through(text.lines)
 
   def stringWriter: Pipe[F, String, Byte] = {
-    _.through(
-      _.flatMap(s => Stream(s.getBytes(StandardCharsets.US_ASCII).toIndexedSeq: _*).covary[F]
-        .append(Stream.emit('\n'.toByte))
-      )
+    _.flatMap(s => Stream.chunk(Chunk.array(s.getBytes(StandardCharsets.US_ASCII)))
+      .append(Stream.emit('\n'.toByte))
     )
   }
 }
 
 object EchoServer {
-  def applyF[F[_]: Concurrent : ContextShift : Log]
-           (socketGroup: SocketGroup,
-            port: Int,
+  def applyF[F[_]: Async : Network : Log]
+           (port: Int,
             maxConnections: Int): F[Server[F]] = for {
-    stopFlag <- MVar.empty[F, Unit]
+    stopFlag <- Deferred[F, Unit]
     semaphore <- Semaphore[F](maxConnections.toLong)
-  } yield new EchoServer[F](socketGroup, port)(stopFlag, semaphore)
+  } yield new EchoServer[F](port)(stopFlag, semaphore)
 }
